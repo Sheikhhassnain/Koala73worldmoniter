@@ -2,13 +2,13 @@ import { CANONICAL_FEEDS, INTEL_SOURCES, SOURCE_REGION_MAP } from '@/config/feed
 import {
   PANEL_CATEGORY_MAP,
   ALL_PANELS,
-  VARIANT_DEFAULTS,
   getEffectivePanelConfig,
   getVariantPanelCategories,
   isPanelEntitled,
   FREE_MAX_PANELS,
   countFreePanelCapUsage,
   isFreePanelCapCounted,
+  isPanelInVariantDefaults,
 } from '@/config/panels';
 import { isProUser } from '@/services/widget-store';
 import { SITE_VARIANT } from '@/config/variant';
@@ -34,6 +34,8 @@ import {
   type ApiPlanLimitNotice,
 } from '@/services/api-plan-limit-notices';
 import { setTrustedHtml, trustedHtml } from '@/utils/dom-utils';
+import { overlayHistory } from '@/utils/overlay-history';
+import { isMobileDevice } from '@/utils';
 
 
 function showToast(msg: string): void {
@@ -77,6 +79,7 @@ export class UnifiedSettings {
   private panelsJustSaved = false;
   private savedTimeout: ReturnType<typeof setTimeout> | null = null;
   private confirmingClose = false;
+  private historyRegistered = false;
   private apiKeys: ApiKeyInfo[] = [];
   private apiKeysLoading = false;
   private apiKeysError = '';
@@ -321,7 +324,7 @@ export class UnifiedSettings {
     document.body.appendChild(this.overlay);
   }
 
-  public open(tab?: TabId): void {
+  public open(tab?: TabId, replaceOverlayId?: string): void {
     if (tab) this.activeTab = tab;
     this.resetPanelDraft();
     // Seed entitlementReady BEFORE render() so the first paint of
@@ -330,6 +333,12 @@ export class UnifiedSettings {
     this.entitlementReady = getEntitlementState() !== null;
     this.render();
     this.overlay.classList.add('active');
+    if (isMobileDevice()) {
+      this.historyRegistered = true;
+      const closeFromHistory = () => this.close(true);
+      if (replaceOverlayId) overlayHistory.replace(replaceOverlayId, 'settings', closeFromHistory);
+      else overlayHistory.open('settings', closeFromHistory);
+    }
     localStorage.setItem('wm-settings-open', '1');
     document.addEventListener('keydown', this.escapeHandler);
     track('settings-open', { tab: tab ?? 'default' });
@@ -383,23 +392,32 @@ export class UnifiedSettings {
     if (next) upgradeSection.replaceWith(next);
   }
 
-  public close(): void {
+  public close(fromHistory = false): void {
+    if (fromHistory) this.historyRegistered = false;
     // Unsaved panel changes → confirm before tearing down. The confirm is a
     // non-blocking in-app dialog (#4559): close() stays synchronous (8 callers)
     // and defers teardown to the user's choice instead of a blocking confirm().
     if (this.hasPendingPanelChanges()) {
+      if (fromHistory && !this.historyRegistered && !this.confirmingClose) {
+        this.historyRegistered = true;
+        overlayHistory.open('settings', () => this.close(true));
+      }
       if (this.confirmingClose) return; // a confirm is already on screen
       this.confirmingClose = true;
       void confirmDialog({ message: t('header.unsavedChanges') }).then((discard) => {
         this.confirmingClose = false;
-        if (discard) this.teardownSettings();
+        if (discard) this.teardownSettings(false);
       });
       return;
     }
-    this.teardownSettings();
+    this.teardownSettings(fromHistory);
   }
 
-  private teardownSettings(): void {
+  private teardownSettings(fromHistory = false): void {
+    if (!fromHistory && this.historyRegistered) {
+      overlayHistory.close('settings');
+    }
+    this.historyRegistered = false;
     this.overlay.classList.remove('active');
     this.prefsCleanup?.();
     this.prefsCleanup = null;
@@ -428,6 +446,8 @@ export class UnifiedSettings {
   }
 
   public destroy(): void {
+    if (this.historyRegistered) overlayHistory.close('settings');
+    this.historyRegistered = false;
     if (this.savedTimeout) clearTimeout(this.savedTimeout);
     this.prefsCleanup?.();
     this.prefsCleanup = null;
@@ -798,7 +818,7 @@ export class UnifiedSettings {
       const resolvedPanel = ALL_PANELS[key] ? getEffectivePanelConfig(key, SITE_VARIANT) : panel;
       const entitled = isPanelEntitled(key, resolvedPanel, pro);
       const locked = !entitled;
-      const changed = !locked && savedSettings[key]?.enabled !== panel.enabled;
+      const changed = !locked && this.getSavedPanelEnabled(key, savedSettings) !== panel.enabled;
       const displayName = this.config.getLocalizedPanelName(key, resolvedPanel.name ?? panel.name);
       return `
         <div class="panel-toggle-item ${panel.enabled && !locked ? 'active' : ''}${changed ? ' changed' : ''}${locked ? ' pro-locked' : ''}" data-panel="${escapeHtml(key)}" aria-pressed="${panel.enabled && !locked}" ${locked ? 'data-pro-locked="1"' : ''}>
@@ -816,10 +836,9 @@ export class UnifiedSettings {
     const cloned: Record<string, PanelConfig> = Object.fromEntries(
       Object.entries(source).map(([key, panel]) => [key, { ...panel }]),
     );
-    const variantDefaults = new Set(VARIANT_DEFAULTS[SITE_VARIANT] ?? []);
     for (const key of Object.keys(ALL_PANELS)) {
       if (!(key in cloned)) {
-        cloned[key] = { ...getEffectivePanelConfig(key, SITE_VARIANT), enabled: variantDefaults.has(key) };
+        cloned[key] = { ...getEffectivePanelConfig(key, SITE_VARIANT), enabled: isPanelInVariantDefaults(key) };
       }
     }
     return cloned;
@@ -830,9 +849,17 @@ export class UnifiedSettings {
     this.panelsJustSaved = false;
   }
 
+  private getSavedPanelEnabled(key: string, savedSettings: Record<string, PanelConfig>): boolean {
+    const savedPanel = savedSettings[key];
+    if (savedPanel) return savedPanel.enabled;
+    return Boolean(ALL_PANELS[key]) && isPanelInVariantDefaults(key);
+  }
+
   private hasPendingPanelChanges(): boolean {
     const savedSettings = this.config.getPanelSettings();
-    return Object.entries(this.draftPanelSettings).some(([key, panel]) => savedSettings[key]?.enabled !== panel.enabled);
+    return Object.entries(this.draftPanelSettings).some(
+      ([key, panel]) => this.getSavedPanelEnabled(key, savedSettings) !== panel.enabled,
+    );
   }
 
   private toggleDraftPanel(key: string): void {
